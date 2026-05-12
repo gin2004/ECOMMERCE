@@ -1,11 +1,11 @@
 #!/bin/sh
-set -eu
+set -e
+
+echo "Starting product service..."
 
 python manage.py migrate
 
-PRODUCT_COUNT=$(
-python manage.py shell -c "from catalog.infrastructure.models import ProductModel; print(ProductModel.objects.count())"
-)
+PRODUCT_COUNT=$(python manage.py shell -c "from catalog.infrastructure.models import ProductModel; print(ProductModel.objects.count())")
 
 if [ "$PRODUCT_COUNT" = "0" ]; then
   echo "Product database is empty. Seeding sample products..."

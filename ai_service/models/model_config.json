@@ -1,0 +1,10 @@
+{
+  "model_type": "RNN",
+  "vocab_size": 201,
+  "embedding_dim": 64,
+  "hidden_dim": 128,
+  "num_layers": 2,
+  "seq_len": 10,
+  "test_accuracy": 28.076639646278554,
+  "training_time": 34.175556659698486
+}

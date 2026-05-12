@@ -2,6 +2,10 @@
 import os
 import sys
 
+# ✨ THÊM 2 DÒNG NÀY
+from dotenv import load_dotenv
+load_dotenv()
+
 # Patch Django host validation so Docker service names with underscores work
 import django.http.request as _r
 _r.validate_host = lambda host, allowed_hosts: True

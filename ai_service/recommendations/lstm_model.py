@@ -1,11 +1,6 @@
 """
-Behavior sequence model — pure numpy/scikit-learn implementation.
-No torch/tensorflow required.
-
-Uses a sliding-window n-gram approach:
-  - Encode product sequences weighted by action type
-  - Train a SGDClassifier (online linear model) to predict next product
-  - Fast, lightweight, works well for cold-start recommendation
+Deep Learning Behavior Prediction - PyTorch Implementation
+Supports RNN, LSTM, BiLSTM models trained on Google Colab
 
 Action weights:
   VIEWED        → 1 repeat
@@ -15,134 +10,199 @@ Action weights:
 
 import os
 import json
-import pickle
 import logging
 import numpy as np
+import torch
+import torch.nn as nn
 from django.conf import settings
 
 logger = logging.getLogger(__name__)
 
 ACTION_WEIGHT = {"VIEWED": 1, "ADDED_TO_CART": 2, "PURCHASED": 3}
-SEQ_LEN = 10  # context window
+SEQ_LEN = 10
+device = torch.device('cpu')  # Use CPU in production
 
+# ── Model Architectures ──────────────────────────────────────────────────────
+
+class RNNModel(nn.Module):
+    """Simple RNN model."""
+    def __init__(self, vocab_size, embedding_dim=64, hidden_dim=128, num_layers=2):
+        super().__init__()
+        self.embedding = nn.Embedding(vocab_size, embedding_dim, padding_idx=0)
+        self.rnn = nn.RNN(embedding_dim, hidden_dim, num_layers, batch_first=True)
+        self.fc = nn.Linear(hidden_dim, vocab_size)
+        self.dropout = nn.Dropout(0.3)
+    
+    def forward(self, x):
+        embedded = self.embedding(x)
+        output, hidden = self.rnn(embedded)
+        output = self.dropout(output[:, -1, :])
+        return self.fc(output)
+
+class LSTMModel(nn.Module):
+    """LSTM model."""
+    def __init__(self, vocab_size, embedding_dim=64, hidden_dim=128, num_layers=2):
+        super().__init__()
+        self.embedding = nn.Embedding(vocab_size, embedding_dim, padding_idx=0)
+        self.lstm = nn.LSTM(embedding_dim, hidden_dim, num_layers, 
+                           batch_first=True, dropout=0.3)
+        self.fc = nn.Linear(hidden_dim, vocab_size)
+        self.dropout = nn.Dropout(0.3)
+    
+    def forward(self, x):
+        embedded = self.embedding(x)
+        output, (hidden, cell) = self.lstm(embedded)
+        output = self.dropout(output[:, -1, :])
+        return self.fc(output)
+
+class BiLSTMModel(nn.Module):
+    """Bidirectional LSTM model."""
+    def __init__(self, vocab_size, embedding_dim=64, hidden_dim=128, num_layers=2):
+        super().__init__()
+        self.embedding = nn.Embedding(vocab_size, embedding_dim, padding_idx=0)
+        self.bilstm = nn.LSTM(embedding_dim, hidden_dim, num_layers,
+                             batch_first=True, dropout=0.3, bidirectional=True)
+        self.fc = nn.Linear(hidden_dim * 2, vocab_size)
+        self.dropout = nn.Dropout(0.3)
+    
+    def forward(self, x):
+        embedded = self.embedding(x)
+        output, (hidden, cell) = self.bilstm(embedded)
+        output = self.dropout(output[:, -1, :])
+        return self.fc(output)
+
+# ── Helper Functions ──────────────────────────────────────────────────────────
 
 def _model_path():
-    os.makedirs(settings.MODEL_DIR, exist_ok=True)
-    return os.path.join(settings.MODEL_DIR, "behavior_model.pkl")
+    return os.path.join(settings.MODEL_DIR, "behavior_model.pth")
 
+def _config_path():
+    return os.path.join(settings.MODEL_DIR, "model_config.json")
 
 def _vocab_path():
-    os.makedirs(settings.MODEL_DIR, exist_ok=True)
     return os.path.join(settings.MODEL_DIR, "product_vocab.json")
 
+# ── Prediction ────────────────────────────────────────────────────────────────
 
-def _build_sequence(behavior_records, vocab):
-    """Encode behavior records into a weighted integer sequence."""
-    sequence = []
-    for r in behavior_records:
-        pid_enc = vocab.get(str(r.get("product_id", "")), 0)
-        weight = ACTION_WEIGHT.get(r.get("action", "VIEWED"), 1)
-        sequence.extend([pid_enc] * weight)
-    return sequence
-
-
-def _sequence_to_features(window):
-    """Convert a fixed-length window into a feature vector (one-hot-ish bag)."""
-    return np.array(window, dtype=np.float32)
-
-
-def build_dataset(behavior_records):
-    product_ids = list({str(r["product_id"]) for r in behavior_records})
-    vocab = {pid: idx + 1 for idx, pid in enumerate(product_ids)}
-    vocab_size = len(vocab) + 1
-
-    sequence = _build_sequence(behavior_records, vocab)
-
-    X, y = [], []
-    for i in range(len(sequence) - SEQ_LEN):
-        window = sequence[i: i + SEQ_LEN]
-        target = sequence[i + SEQ_LEN]
-        X.append(window)
-        y.append(target)
-
-    return np.array(X, dtype=np.float32), np.array(y, dtype=np.int32), vocab, vocab_size
-
-
-def train(behavior_records):
-    """Train model on behavior records and persist to disk."""
-    from sklearn.linear_model import SGDClassifier
-    from sklearn.preprocessing import LabelEncoder
-
-    if len(behavior_records) < SEQ_LEN + 5:
-        logger.warning("Not enough data to train behavior model")
-        return None
-
-    X, y, vocab, vocab_size = build_dataset(behavior_records)
-    if len(X) == 0:
-        return None
-
-    # Filter classes with at least 1 sample
-    unique_classes = np.unique(y)
-    if len(unique_classes) < 2:
-        logger.warning("Need at least 2 distinct target classes")
-        return None
-
-    clf = SGDClassifier(
-        loss="modified_huber",
-        max_iter=100,
-        tol=1e-3,
-        random_state=42,
-        n_jobs=-1,
-    )
-    clf.fit(X, y)
-
-    with open(_model_path(), "wb") as f:
-        pickle.dump(clf, f)
-    with open(_vocab_path(), "w") as f:
-        json.dump(vocab, f)
-
-    logger.info(f"Behavior model trained: {len(X)} samples, vocab_size={vocab_size}")
-    return clf
-
+_cached_model = None
+_cached_vocab = None
+_cached_reverse_vocab = None
 
 def predict(user_behavior_sequence, top_k=5):
     """
-    user_behavior_sequence: list of {product_id, action}
-    Returns list of predicted product_ids (strings), top_k.
+    Predict next products using trained deep learning model.
+    
+    Args:
+        user_behavior_sequence: List of behavior dicts [
+            {'product_id': 'prod_1', 'action': 'VIEWED'},
+            ...
+        ]
+        top_k: Number of predictions
+        
+    Returns:
+        List of product_ids: ['prod_5', 'prod_3', ...]
     """
+    global _cached_model, _cached_vocab, _cached_reverse_vocab
+    
     model_file = _model_path()
+    config_file = _config_path()
     vocab_file = _vocab_path()
-
-    if not os.path.exists(model_file) or not os.path.exists(vocab_file):
-        logger.warning("Behavior model not trained yet — skipping LSTM boost")
+    
+    # Check files exist
+    if not all(os.path.exists(f) for f in [model_file, config_file, vocab_file]):
+        logger.warning("Model files not found - skipping LSTM predictions")
         return []
-
+    
     try:
-        with open(model_file, "rb") as f:
-            clf = pickle.load(f)
-        with open(vocab_file) as f:
-            vocab = json.load(f)
-        reverse_vocab = {v: k for k, v in vocab.items()}
-
-        sequence = [vocab.get(str(r["product_id"]), 0)
-                    for r in user_behavior_sequence[-SEQ_LEN:]]
+        # Load vocab (cached)
+        if _cached_vocab is None:
+            with open(vocab_file) as f:
+                _cached_vocab = json.load(f)
+            _cached_reverse_vocab = {v: k for k, v in _cached_vocab.items()}
+        
+        # Load model (cached)
+        if _cached_model is None:
+            with open(config_file) as f:
+                config = json.load(f)
+            
+            # Create model architecture
+            model_type = config['model_type']
+            vocab_size = config['vocab_size']
+            
+            if model_type == 'RNN':
+                model = RNNModel(vocab_size)
+            elif model_type == 'LSTM':
+                model = LSTMModel(vocab_size)
+            elif model_type == 'BiLSTM':
+                model = BiLSTMModel(vocab_size)
+            else:
+                raise ValueError(f"Unknown model type: {model_type}")
+            
+            # Load weights
+            model.load_state_dict(torch.load(model_file, map_location=device))
+            model.eval()
+            _cached_model = model
+            
+            logger.info(f"Loaded {model_type} model (accuracy: {config.get('test_accuracy', 0):.2f}%)")
+        
+        # Encode sequence with action weights
+        sequence = []
+        for r in user_behavior_sequence[-50:]:  # Use last 50 behaviors
+            prod_id = str(r.get("product_id", ""))
+            action = r.get("action", "VIEWED")
+            weight = ACTION_WEIGHT.get(action, 1)
+            
+            if prod_id in _cached_vocab:
+                encoded = _cached_vocab[prod_id]
+                sequence.extend([encoded] * weight)
+        
+        # Take last SEQ_LEN items
+        sequence = sequence[-SEQ_LEN:]
+        
+        # Pad if needed
         if len(sequence) < SEQ_LEN:
             sequence = [0] * (SEQ_LEN - len(sequence)) + sequence
-
-        X = np.array([sequence], dtype=np.float32)
-
-        # Get probability estimates for all classes
-        probs = clf.predict_proba(X)[0]
-        classes = clf.classes_
-
-        top_indices = np.argsort(probs)[::-1][:top_k]
+        
+        # Predict
+        with torch.no_grad():
+            X = torch.LongTensor([sequence]).to(device)
+            outputs = _cached_model(X)
+            probs = torch.softmax(outputs, dim=1)[0]
+        
+        # Get top-k
+        top_probs, top_indices = torch.topk(probs, min(top_k * 2, len(probs)))
+        
         results = []
-        for i in top_indices:
-            class_id = int(classes[i])
-            if class_id in reverse_vocab:
-                results.append(reverse_vocab[class_id])
+        for idx in top_indices:
+            prod_idx = idx.item()
+            if prod_idx in _cached_reverse_vocab:
+                prod_id = _cached_reverse_vocab[prod_idx]
+                # Skip if already in recent sequence (avoid recommending same products)
+                if prod_id not in [r.get("product_id") for r in user_behavior_sequence[-10:]]:
+                    results.append(prod_id)
+                    if len(results) >= top_k:
+                        break
+        
         return results
-
+    
     except Exception as e:
-        logger.error(f"Behavior model predict error: {e}")
+        logger.error(f"Prediction error: {e}")
         return []
+
+
+# ── Training (placeholder - train on Colab) ──────────────────────────────────
+
+def train(behavior_records):
+    """
+    Training is done on Google Colab with GPU.
+    This function is kept for API compatibility.
+    
+    To train:
+    1. Export data: python export_training_data.py
+    2. Upload to Google Colab
+    3. Run training notebook
+    4. Download model files to models/
+    """
+    logger.warning("Training should be done on Google Colab with GPU")
+    logger.info("Use export_training_data.py to export data, then train on Colab")
+    return None
